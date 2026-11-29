@@ -32,3 +32,28 @@ test('verified public attribution emails are allowed only in the license file', 
     fs.rmSync(temp, { recursive: true, force: true })
   }
 })
+
+test('a watchlist root that is set but missing stops the scan with exit 2', () => {
+  const scanner = path.resolve(__dirname, '../scripts/secrets-scan.mjs')
+  const temp = path.resolve(fs.mkdtempSync(path.join(os.tmpdir(), 'files-launcher-scan-test-')))
+  assert.ok(temp.startsWith(path.resolve(os.tmpdir()) + path.sep))
+  const repo = path.join(temp, 'repo')
+  const emptyFamily = path.join(temp, 'family-without-people-csv')
+  const run = (extraEnv) => spawnSync(process.execPath, [scanner, '--staged', '--block'], {
+    cwd: repo,
+    env: { ...process.env, KB_ROOT: '', FAMILY_ROOT: '', ...extraEnv },
+    encoding: 'utf8',
+  })
+  try {
+    fs.mkdirSync(repo)
+    fs.mkdirSync(emptyFamily)
+    execFileSync('git', ['init', '-q', '-b', 'main', repo])
+    fs.writeFileSync(path.join(repo, 'notes.txt'), 'synthetic text\n')
+    execFileSync('git', ['-C', repo, 'add', 'notes.txt'])
+    assert.equal(run({}).status, 0, 'Unset roots keep the structural-only scan')
+    assert.equal(run({ KB_ROOT: path.join(temp, 'kb-moved-away') }).status, 2, 'Missing KB_ROOT stops the scan')
+    assert.equal(run({ FAMILY_ROOT: emptyFamily }).status, 2, 'FAMILY_ROOT without people.csv stops the scan')
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true })
+  }
+})
