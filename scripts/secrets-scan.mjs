@@ -277,9 +277,9 @@ function getFilesByMode(mode) {
   try {
     switch (mode) {
       case 'staged':
-        return gitList(['diff', '--cached', '--name-only', '-z', '--diff-filter=ACM']);
+        return gitList(['diff', '--cached', '--name-only', '-z', '--no-renames', '--diff-filter=ACM']);
       case 'files-from-diff':
-        return gitList(['diff', '--name-only', '-z', '--diff-filter=ACM', 'HEAD']);
+        return gitList(['diff', '--name-only', '-z', '--no-renames', '--diff-filter=ACM', 'HEAD']);
       case 'all-tracked':
         return gitList(['ls-files', '-z']);
       case 'packaged':
@@ -361,22 +361,102 @@ function matchesNeedle(line, needle) {
   }
 }
 
+// 無音でスキップすると「scanned N件」に数だけ入り、走査済みに見えて
+// しまう。1MB超のファイルへ秘密を置けばゲートを素通りできてしまうため、
+// 少なくとも気づけるようにstderrへ出す（ブロック挙動は変えない）。
+function warnTooLarge(path, size) {
+  console.error(`WARN: skipped ${path} (${size} bytes > ${MAX_FILE_SIZE}) — too large to scan for secrets`);
+}
+
 function scanFile(path, needleMap, structuralPatterns) {
   if (!existsSync(path)) return [];
   let stat;
   try { stat = statSync(path); } catch { return []; }
   if (!stat.isFile()) return [];
   if (stat.size > MAX_FILE_SIZE) {
-    // 無音でスキップすると「scanned N件」に数だけ入り、走査済みに見えて
-    // しまう。1MB超のファイルへ秘密を置けばゲートを素通りできてしまうため、
-    // 少なくとも気づけるようにstderrへ出す（ブロック挙動は変えない）。
-    console.error(`WARN: skipped ${path} (${stat.size} bytes > ${MAX_FILE_SIZE}) — too large to scan for secrets`);
+    warnTooLarge(path, stat.size);
     return [];
   }
 
   let content;
   try { content = readFileSync(path, 'utf8'); } catch { return []; }
 
+  return scanContent(path, content, needleMap, structuralPatterns);
+}
+
+// === Index (staged) content ===
+// --staged は commit される中身（index の blob）を走査する。作業ツリーを読むと、
+// add した後に作業ツリーだけ直した・消した場合に、commit される版を見逃す。
+// Scan the index blob for --staged: the working tree can differ from what is committed.
+
+function readIndexEntries() {
+  // "<mode> <sha> <stage>\t<path>\0"
+  const entries = new Map();
+  // --full-name + ':/' keeps paths repository-relative, matching `git diff --name-only`.
+  for (const record of gitList(['ls-files', '--stage', '-z', '--full-name', '--', ':/'])) {
+    const tab = record.indexOf('\t');
+    if (tab < 0) continue;
+    const [mode, sha, stage] = record.slice(0, tab).split(' ');
+    if (stage !== '0') continue;
+    entries.set(record.slice(tab + 1), { mode, sha });
+  }
+  return entries;
+}
+
+function readBlobs(shas) {
+  const unique = [...new Set(shas)];
+  const blobs = new Map();
+  if (unique.length === 0) return blobs;
+  const opts = { maxBuffer: 256 * 1024 * 1024 };
+  const check = execFileSync('git', ['cat-file', '--batch-check'], { ...opts, input: unique.join('\n') + '\n', encoding: 'utf8' });
+  const small = [];
+  for (const line of check.split('\n').filter(Boolean)) {
+    const [sha, type, size] = line.split(' ');
+    if (type !== 'blob') continue;
+    const n = Number(size);
+    blobs.set(sha, { size: n, content: null });
+    if (n <= MAX_FILE_SIZE) small.push(sha);
+  }
+  if (small.length === 0) return blobs;
+  const out = execFileSync('git', ['cat-file', '--batch'], { ...opts, input: small.join('\n') + '\n' });
+  let pos = 0;
+  while (pos < out.length) {
+    const nl = out.indexOf(0x0a, pos);
+    if (nl < 0) break;
+    const [sha, type, size] = out.subarray(pos, nl).toString('utf8').split(' ');
+    pos = nl + 1;
+    if (type !== 'blob') continue;
+    const n = Number(size);
+    blobs.get(sha).content = out.subarray(pos, pos + n).toString('utf8');
+    pos += n + 1;
+  }
+  return blobs;
+}
+
+function scanStagedFiles(files, needleMap, structuralPatterns) {
+  const index = readIndexEntries();
+  const targets = [];
+  for (const path of files) {
+    const entry = index.get(path);
+    // 160000 = submodule (gitlink): not a file in this repository.
+    if (!entry || entry.mode === '160000') continue;
+    targets.push({ path, sha: entry.sha });
+  }
+  const blobs = readBlobs(targets.map(t => t.sha));
+  const hits = [];
+  for (const { path, sha } of targets) {
+    const blob = blobs.get(sha);
+    if (!blob) continue;
+    if (blob.size > MAX_FILE_SIZE) {
+      warnTooLarge(path, blob.size);
+      continue;
+    }
+    hits.push(...scanContent(path, blob.content, needleMap, structuralPatterns));
+  }
+  return hits;
+}
+
+function scanContent(path, content, needleMap, structuralPatterns) {
   const hits = [];
   const lines = content.split('\n');
 
@@ -555,9 +635,13 @@ function main() {
   const filesToScan = allFiles.filter(f => !isExempt(f) && !isBinary(f) && !isSkipFilename(f));
 
   const allHits = [];
-  for (const file of filesToScan) {
-    const hits = scanFile(file, needleMap, structuralPatterns);
-    allHits.push(...hits);
+  if (args.mode === 'staged') {
+    allHits.push(...scanStagedFiles(filesToScan, needleMap, structuralPatterns));
+  } else {
+    for (const file of filesToScan) {
+      const hits = scanFile(file, needleMap, structuralPatterns);
+      allHits.push(...hits);
+    }
   }
 
   for (const w of warnings) console.error(w);
