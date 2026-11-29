@@ -136,7 +136,9 @@ function createFilesLauncher({ window, document, getEntries, subscribe, unsubscr
     popover.append(header, toolbar, entryArea, message); document.body.append(popover)
     listen(popover, 'keydown', event => {
       if (busy || modalOpen()) return
-      const items = [...popover.querySelectorAll('button:not(:disabled)')], at = items.indexOf(document.activeElement)
+      // Buttons inside a closed <details> are not rendered and cannot take focus;
+      // keep its <summary> so the section can still be opened from the keyboard.
+      const items = [...popover.querySelectorAll('button:not(:disabled), summary')].filter(node => node.localName === 'summary' || !node.closest('details:not([open])')), at = items.indexOf(document.activeElement)
       if (['ArrowDown', 'ArrowRight', 'ArrowUp', 'ArrowLeft', 'Home', 'End'].includes(event.key)) {
         event.preventDefault(); const delta = ['ArrowUp', 'ArrowLeft'].includes(event.key) ? -1 : 1
         items[event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 : (at + delta + items.length) % items.length]?.focus()
