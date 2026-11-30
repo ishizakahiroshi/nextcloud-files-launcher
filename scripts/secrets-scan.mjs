@@ -274,13 +274,15 @@ function gitList(args, options = {}) {
 }
 
 // T (type change, e.g. symlink -> regular file) is included: the new content is committed too.
+// --no-relative: a user config diff.relative=true would otherwise limit the listing to the
+// current subdirectory. Paths are repository-relative either way.
 function getFilesByMode(mode) {
   try {
     switch (mode) {
       case 'staged':
-        return gitList(['diff', '--cached', '--name-only', '-z', '--no-renames', '--diff-filter=ACMT']);
+        return gitList(['diff', '--cached', '--name-only', '-z', '--no-relative', '--no-renames', '--diff-filter=ACMT']);
       case 'files-from-diff':
-        return gitList(['diff', '--name-only', '-z', '--no-renames', '--diff-filter=ACMT', 'HEAD']);
+        return gitList(['diff', '--name-only', '-z', '--no-relative', '--no-renames', '--diff-filter=ACMT', 'HEAD']);
       case 'all-tracked':
         return gitList(['ls-files', '-z']);
       case 'packaged':
@@ -369,10 +371,12 @@ function warnTooLarge(path, size) {
   console.error(`WARN: skipped ${path} (${size} bytes > ${MAX_FILE_SIZE}) — too large to scan for secrets`);
 }
 
-function scanFile(path, needleMap, structuralPatterns) {
-  if (!existsSync(path)) return [];
+// readPath: where to read the file from when it differs from the reported path
+// (e.g. repository-relative paths read from a subdirectory).
+function scanFile(path, needleMap, structuralPatterns, readPath = path) {
+  if (!existsSync(readPath)) return [];
   let stat;
-  try { stat = statSync(path); } catch { return []; }
+  try { stat = statSync(readPath); } catch { return []; }
   if (!stat.isFile()) return [];
   if (stat.size > MAX_FILE_SIZE) {
     warnTooLarge(path, stat.size);
@@ -380,7 +384,7 @@ function scanFile(path, needleMap, structuralPatterns) {
   }
 
   let content;
-  try { content = readFileSync(path, 'utf8'); } catch { return []; }
+  try { content = readFileSync(readPath, 'utf8'); } catch { return []; }
 
   return scanContent(path, content, needleMap, structuralPatterns);
 }
@@ -393,11 +397,18 @@ function scanFile(path, needleMap, structuralPatterns) {
 function readIndexEntries() {
   // "<mode> <sha> <stage>\t<path>\0"
   const entries = new Map();
-  // Run from the top level without a pathspec so paths are repository-relative, matching
-  // `git diff --name-only`. A pathspec would change meaning under GIT_LITERAL_PATHSPECS
-  // and friends (e.g. ':/' becomes a literal path and the listing comes back empty).
-  const top = execFileSync('git', ['rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim();
-  for (const record of gitList(['ls-files', '--stage', '-z'], { cwd: top })) {
+  // Stay in the caller's cwd: a relative GIT_DIR / GIT_WORK_TREE is resolved from it, as
+  // for `git commit`. ':/' with --full-name lists the whole index with repository-relative
+  // paths, matching `git diff --name-only --no-relative`. The GIT_*_PATHSPECS variables are
+  // removed for this call only, because they would change the meaning of ':/' (e.g. under
+  // GIT_LITERAL_PATHSPECS it becomes a literal path and the listing comes back empty).
+  // Compared case-insensitively because environment names are case-insensitive on Windows.
+  const pathspecVars = new Set(['GIT_LITERAL_PATHSPECS', 'GIT_GLOB_PATHSPECS', 'GIT_NOGLOB_PATHSPECS', 'GIT_ICASE_PATHSPECS']);
+  const env = {};
+  for (const [name, value] of Object.entries(process.env)) {
+    if (!pathspecVars.has(name.toUpperCase())) env[name] = value;
+  }
+  for (const record of gitList(['ls-files', '--stage', '-z', '--full-name', '--', ':/'], { env })) {
     const tab = record.indexOf('\t');
     if (tab < 0) continue;
     const [mode, sha, stage] = record.slice(0, tab).split(' ');
@@ -653,8 +664,14 @@ function main() {
   if (args.mode === 'staged') {
     allHits.push(...scanStagedFiles(filesToScan, needleMap, structuralPatterns));
   } else {
+    // files-from-diff lists repository-relative paths (--no-relative); read them from the
+    // top level so a run from a subdirectory still finds them. all-tracked lists paths
+    // relative to the cwd, so those are read as they are.
+    const readRoot = args.mode === 'files-from-diff'
+      ? execFileSync('git', ['rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim()
+      : null;
     for (const file of filesToScan) {
-      const hits = scanFile(file, needleMap, structuralPatterns);
+      const hits = scanFile(file, needleMap, structuralPatterns, readRoot ? join(readRoot, file) : file);
       allHits.push(...hits);
     }
   }

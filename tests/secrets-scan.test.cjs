@@ -4,6 +4,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const os = require('node:os')
 const { execFileSync, spawnSync } = require('node:child_process')
+const { pathToFileURL } = require('node:url')
 
 test('verified public attribution emails are allowed only in the license file', () => {
   const scanner = path.resolve(__dirname, '../scripts/secrets-scan.mjs')
@@ -123,6 +124,99 @@ test('staged scan covers a type change from symlink to regular file', () => {
     git(['update-index', '--cacheinfo', `100644,${content},link.md`])
     assert.match(git(['diff', '--cached', '--name-status']), /^T\tlink\.md$/m, 'Fixture is recorded as a type change')
     assert.equal(run().status, 1, 'A symlink replaced by a regular file is scanned')
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true })
+  }
+})
+
+test('staged scan stops when a staged path is missing from the index listing', () => {
+  const scanner = path.resolve(__dirname, '../scripts/secrets-scan.mjs')
+  const temp = path.resolve(fs.mkdtempSync(path.join(os.tmpdir(), 'files-launcher-scan-test-')))
+  assert.ok(temp.startsWith(path.resolve(os.tmpdir()) + path.sep))
+  const repo = path.join(temp, 'repo')
+  // Preloaded module that drops one path from `git ls-files --stage`, so the listing of
+  // staged files and the index disagree. The scanner itself is not changed.
+  const dropper = path.join(temp, 'drop-index-entry.mjs')
+  const run = (preload) => spawnSync(process.execPath, [
+    ...(preload ? ['--import', pathToFileURL(dropper).href] : []),
+    scanner, '--staged', '--block',
+  ], { cwd: repo, env: { ...process.env, KB_ROOT: '', FAMILY_ROOT: '' }, encoding: 'utf8' })
+  try {
+    fs.mkdirSync(repo)
+    fs.writeFileSync(dropper, [
+      "import cp from 'node:child_process'",
+      "import { syncBuiltinESMExports } from 'node:module'",
+      'const real = cp.execFileSync',
+      'cp.execFileSync = function (file, args, options) {',
+      '  const out = real.call(this, file, args, options)',
+      "  if (file === 'git' && Array.isArray(args) && args[0] === 'ls-files' && args.includes('--stage')) {",
+      "    return String(out).split('\\0').filter(r => !r.endsWith('\\tnotes.md')).join('\\0')",
+      '  }',
+      '  return out',
+      '}',
+      'syncBuiltinESMExports()',
+      '',
+    ].join('\n'))
+    execFileSync('git', ['init', '-q', '-b', 'main', repo])
+    fs.writeFileSync(path.join(repo, 'notes.md'), 'synthetic text\n')
+    execFileSync('git', ['-C', repo, 'add', 'notes.md'])
+    assert.equal(run(false).status, 0, 'Baseline: clean staged file passes')
+    const result = run(true)
+    assert.equal(result.status, 2, 'A staged path missing from the index stops the scan')
+    assert.match(result.stderr, /staged path not found in the index: notes\.md/)
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true })
+  }
+})
+
+test('staged scan from a subdirectory with a relative GIT_DIR reads the same index as git', () => {
+  const scanner = path.resolve(__dirname, '../scripts/secrets-scan.mjs')
+  const temp = path.resolve(fs.mkdtempSync(path.join(os.tmpdir(), 'files-launcher-scan-test-')))
+  assert.ok(temp.startsWith(path.resolve(os.tmpdir()) + path.sep))
+  const unreviewedEmail = 'contact' + '@' + 'sample.invalid'
+  const run = () => spawnSync(process.execPath, [scanner, '--staged', '--block'], {
+    cwd: path.join(temp, 'sub'),
+    env: { ...process.env, KB_ROOT: '', FAMILY_ROOT: '', GIT_DIR: '../.git', GIT_WORK_TREE: '..' },
+    encoding: 'utf8',
+  })
+  try {
+    execFileSync('git', ['init', '-q', '-b', 'main', temp])
+    fs.mkdirSync(path.join(temp, 'sub'))
+    fs.writeFileSync(path.join(temp, 'sub', 'clean.md'), 'synthetic text\n')
+    execFileSync('git', ['-C', temp, 'add', 'sub/clean.md'])
+    const clean = run()
+    assert.equal(clean.status, 0, 'A clean staged file passes: ' + clean.stderr)
+    fs.writeFileSync(path.join(temp, 'top.md'), unreviewedEmail + '\n')
+    execFileSync('git', ['-C', temp, 'add', 'top.md'])
+    assert.equal(run().status, 1, 'A staged file outside the subdirectory is blocked')
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true })
+  }
+})
+
+test('scans run from a subdirectory cover the whole repository even with diff.relative', () => {
+  const scanner = path.resolve(__dirname, '../scripts/secrets-scan.mjs')
+  const temp = path.resolve(fs.mkdtempSync(path.join(os.tmpdir(), 'files-launcher-scan-test-')))
+  assert.ok(temp.startsWith(path.resolve(os.tmpdir()) + path.sep))
+  const unreviewedEmail = 'contact' + '@' + 'sample.invalid'
+  const git = (...args) => execFileSync('git', ['-C', temp, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', ...args])
+  const run = (mode) => spawnSync(process.execPath, [scanner, mode, '--block'], {
+    cwd: path.join(temp, 'sub'),
+    env: { ...process.env, KB_ROOT: '', FAMILY_ROOT: '' },
+    encoding: 'utf8',
+  })
+  try {
+    execFileSync('git', ['init', '-q', '-b', 'main', temp])
+    fs.mkdirSync(path.join(temp, 'sub'))
+    fs.writeFileSync(path.join(temp, 'sub', 'keep.md'), 'synthetic text\n')
+    fs.writeFileSync(path.join(temp, 'top.md'), 'synthetic text\n')
+    git('add', 'sub/keep.md', 'top.md')
+    git('commit', '-q', '-m', 'base')
+    git('config', 'diff.relative', 'true')
+    fs.writeFileSync(path.join(temp, 'top.md'), unreviewedEmail + '\n')
+    git('add', 'top.md')
+    assert.equal(run('--staged').status, 1, 'Staged scan sees a file outside the subdirectory')
+    assert.equal(run('--files-from-diff').status, 1, 'Diff scan sees a file outside the subdirectory')
   } finally {
     fs.rmSync(temp, { recursive: true, force: true })
   }
