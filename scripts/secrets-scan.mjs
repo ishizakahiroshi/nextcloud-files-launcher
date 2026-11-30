@@ -268,18 +268,19 @@ function getStructuralPatterns() {
 
 // -z で NUL 区切りにする。付けないと git は日本語名・空白/引用符入りの名前を
 // "\343\201..." のように八進エスケープして引用符で囲んで返し、readFileSync が開けず取りこぼす。
-function gitList(args) {
-  return execFileSync('git', args, { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 })
+function gitList(args, options = {}) {
+  return execFileSync('git', args, { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, ...options })
     .split('\0').filter(Boolean);
 }
 
+// T (type change, e.g. symlink -> regular file) is included: the new content is committed too.
 function getFilesByMode(mode) {
   try {
     switch (mode) {
       case 'staged':
-        return gitList(['diff', '--cached', '--name-only', '-z', '--no-renames', '--diff-filter=ACM']);
+        return gitList(['diff', '--cached', '--name-only', '-z', '--no-renames', '--diff-filter=ACMT']);
       case 'files-from-diff':
-        return gitList(['diff', '--name-only', '-z', '--no-renames', '--diff-filter=ACM', 'HEAD']);
+        return gitList(['diff', '--name-only', '-z', '--no-renames', '--diff-filter=ACMT', 'HEAD']);
       case 'all-tracked':
         return gitList(['ls-files', '-z']);
       case 'packaged':
@@ -392,8 +393,11 @@ function scanFile(path, needleMap, structuralPatterns) {
 function readIndexEntries() {
   // "<mode> <sha> <stage>\t<path>\0"
   const entries = new Map();
-  // --full-name + ':/' keeps paths repository-relative, matching `git diff --name-only`.
-  for (const record of gitList(['ls-files', '--stage', '-z', '--full-name', '--', ':/'])) {
+  // Run from the top level without a pathspec so paths are repository-relative, matching
+  // `git diff --name-only`. A pathspec would change meaning under GIT_LITERAL_PATHSPECS
+  // and friends (e.g. ':/' becomes a literal path and the listing comes back empty).
+  const top = execFileSync('git', ['rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim();
+  for (const record of gitList(['ls-files', '--stage', '-z'], { cwd: top })) {
     const tab = record.indexOf('\t');
     if (tab < 0) continue;
     const [mode, sha, stage] = record.slice(0, tab).split(' ');
@@ -436,11 +440,22 @@ function readBlobs(shas) {
 function scanStagedFiles(files, needleMap, structuralPatterns) {
   const index = readIndexEntries();
   const targets = [];
+  const missing = [];
   for (const path of files) {
     const entry = index.get(path);
+    if (!entry) { missing.push(path); continue; }
     // 160000 = submodule (gitlink): not a file in this repository.
-    if (!entry || entry.mode === '160000') continue;
+    if (entry.mode === '160000') continue;
     targets.push({ path, sha: entry.sha });
+  }
+  // A staged path that cannot be found in the index would otherwise be skipped silently
+  // and counted as scanned. Stop instead (fail closed).
+  if (missing.length > 0) {
+    for (const path of missing) {
+      console.error(`ERROR: staged path not found in the index: ${path} — cannot scan what will be committed`);
+    }
+    console.error('ERROR: index に見つからない staged のファイルがあるため、commit される中身を走査できません');
+    process.exit(2);
   }
   const blobs = readBlobs(targets.map(t => t.sha));
   const hits = [];

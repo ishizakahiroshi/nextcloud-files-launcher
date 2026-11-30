@@ -84,6 +84,50 @@ test('staged scan reads what will be committed, including renames and index-only
   }
 })
 
+test('staged scan still reads the index when git pathspecs are literal', () => {
+  const scanner = path.resolve(__dirname, '../scripts/secrets-scan.mjs')
+  const temp = path.resolve(fs.mkdtempSync(path.join(os.tmpdir(), 'files-launcher-scan-test-')))
+  assert.ok(temp.startsWith(path.resolve(os.tmpdir()) + path.sep))
+  const unreviewedEmail = 'contact' + '@' + 'sample.invalid'
+  const run = (extraEnv) => spawnSync(process.execPath, [scanner, '--staged', '--block'], {
+    cwd: temp,
+    env: { ...process.env, KB_ROOT: '', FAMILY_ROOT: '', ...extraEnv },
+    encoding: 'utf8',
+  })
+  try {
+    execFileSync('git', ['init', '-q', '-b', 'main', temp])
+    fs.writeFileSync(path.join(temp, 'notes.md'), unreviewedEmail + '\n')
+    execFileSync('git', ['-C', temp, 'add', 'notes.md'])
+    assert.equal(run({}).status, 1, 'Baseline: the staged file is blocked')
+    assert.equal(run({ GIT_LITERAL_PATHSPECS: '1' }).status, 1, 'Literal pathspecs do not empty the scan')
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true })
+  }
+})
+
+test('staged scan covers a type change from symlink to regular file', () => {
+  const scanner = path.resolve(__dirname, '../scripts/secrets-scan.mjs')
+  const temp = path.resolve(fs.mkdtempSync(path.join(os.tmpdir(), 'files-launcher-scan-test-')))
+  assert.ok(temp.startsWith(path.resolve(os.tmpdir()) + path.sep))
+  const env = { ...process.env, KB_ROOT: '', FAMILY_ROOT: '' }
+  const run = () => spawnSync(process.execPath, [scanner, '--staged', '--block'], { cwd: temp, env, encoding: 'utf8' })
+  const git = (args, input) => execFileSync('git', ['-C', temp, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', ...args], { input, encoding: 'utf8' })
+  const unreviewedEmail = 'contact' + '@' + 'sample.invalid'
+  try {
+    execFileSync('git', ['init', '-q', '-b', 'main', temp])
+    // Build index entries directly so the fixture does not depend on symlink support.
+    const target = git(['hash-object', '-w', '--stdin'], 'target.md').trim()
+    git(['update-index', '--add', '--cacheinfo', `120000,${target},link.md`])
+    git(['commit', '-q', '-m', 'base'])
+    const content = git(['hash-object', '-w', '--stdin'], unreviewedEmail + '\n').trim()
+    git(['update-index', '--cacheinfo', `100644,${content},link.md`])
+    assert.match(git(['diff', '--cached', '--name-status']), /^T\tlink\.md$/m, 'Fixture is recorded as a type change')
+    assert.equal(run().status, 1, 'A symlink replaced by a regular file is scanned')
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true })
+  }
+})
+
 test('a watchlist root that is set but missing stops the scan with exit 2', () => {
   const scanner = path.resolve(__dirname, '../scripts/secrets-scan.mjs')
   const temp = path.resolve(fs.mkdtempSync(path.join(os.tmpdir(), 'files-launcher-scan-test-')))
