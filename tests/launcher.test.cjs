@@ -235,6 +235,30 @@ test('Japanese catalog translates all owned labels, accessible names and failure
   app.launcher.destroy(); app.dom.window.close()
 })
 
+test('arrow keys skip buttons inside a closed Other actions section and stop on its summary', async () => {
+  const app = setup({ entries: [
+    { id: 'folder', displayName: 'Folder', handler() {} },
+    { id: 'other', displayName: 'Other action', category: 2, handler() {} },
+  ] })
+  app.update(); await flush(); app.open()
+  const { document, window } = app
+  const press = key => document.activeElement.dispatchEvent(new window.KeyboardEvent('keydown', { key, bubbles: true }))
+  const close = document.querySelector('.files-launcher-close'), details = document.querySelector('.files-launcher-other'), summary = details.querySelector('summary')
+  const uploads = [...document.querySelectorAll('.files-launcher-upload-button')]
+  assert.equal(details.open, false)
+  uploads[uploads.length - 1].focus(); press('ArrowDown')
+  assert.equal(document.activeElement, summary, 'ArrowDown from the last visible upload reaches the summary')
+  press('ArrowDown')
+  assert.equal(document.activeElement, close, 'ArrowDown from the summary wraps to the first control')
+  press('ArrowUp')
+  assert.equal(document.activeElement, summary, 'ArrowUp from the first control wraps to the summary')
+  press('End')
+  assert.equal(document.activeElement, summary, 'End selects the last reachable control')
+  details.open = true; press('ArrowDown')
+  assert.equal(document.activeElement, document.querySelector('[data-entry-id="other"]'), 'An open section is reachable from its summary')
+  app.launcher.destroy(); app.dom.window.close()
+})
+
 test('Nextcloud Japanese JS and JSON catalogs register the same translations and plural rule', () => {
   const json = JSON.parse(readFileSync(join(__dirname, '../l10n/ja.json'), 'utf8')); let registration
   runInNewContext(readFileSync(join(__dirname, '../l10n/ja.js'), 'utf8'), { OC: { L10N: { register(...args) { registration = JSON.parse(JSON.stringify(args)) } } } })

@@ -15,7 +15,9 @@ import { join } from 'node:path';
 // KB_ROOT / FAMILY_ROOT are required env vars (no hardcoded default so this
 // script can ship as portable OSS without exposing a personal directory).
 // If unset, the kb/family watchlists are skipped and only structural regex
-// runs. Setup (example, PowerShell):
+// runs. If set but the folder (or family/people.csv) is missing, the scan stops
+// with exit 2 so a moved watchlist cannot shrink protection silently.
+// Setup (example, PowerShell):
 //   $env:KB_ROOT     = 'C:/path/to/kb'
 //   $env:FAMILY_ROOT = 'C:/path/to/family'
 // bash/zsh:
@@ -266,18 +268,21 @@ function getStructuralPatterns() {
 
 // -z で NUL 区切りにする。付けないと git は日本語名・空白/引用符入りの名前を
 // "\343\201..." のように八進エスケープして引用符で囲んで返し、readFileSync が開けず取りこぼす。
-function gitList(args) {
-  return execFileSync('git', args, { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 })
+function gitList(args, options = {}) {
+  return execFileSync('git', args, { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, ...options })
     .split('\0').filter(Boolean);
 }
 
+// T (type change, e.g. symlink -> regular file) is included: the new content is committed too.
+// --no-relative: a user config diff.relative=true would otherwise limit the listing to the
+// current subdirectory. Paths are repository-relative either way.
 function getFilesByMode(mode) {
   try {
     switch (mode) {
       case 'staged':
-        return gitList(['diff', '--cached', '--name-only', '-z', '--diff-filter=ACM']);
+        return gitList(['diff', '--cached', '--name-only', '-z', '--no-relative', '--no-renames', '--diff-filter=ACMT']);
       case 'files-from-diff':
-        return gitList(['diff', '--name-only', '-z', '--diff-filter=ACM', 'HEAD']);
+        return gitList(['diff', '--name-only', '-z', '--no-relative', '--no-renames', '--diff-filter=ACMT', 'HEAD']);
       case 'all-tracked':
         return gitList(['ls-files', '-z']);
       case 'packaged':
@@ -359,22 +364,125 @@ function matchesNeedle(line, needle) {
   }
 }
 
-function scanFile(path, needleMap, structuralPatterns) {
-  if (!existsSync(path)) return [];
+// 無音でスキップすると「scanned N件」に数だけ入り、走査済みに見えて
+// しまう。1MB超のファイルへ秘密を置けばゲートを素通りできてしまうため、
+// 少なくとも気づけるようにstderrへ出す（ブロック挙動は変えない）。
+function warnTooLarge(path, size) {
+  console.error(`WARN: skipped ${path} (${size} bytes > ${MAX_FILE_SIZE}) — too large to scan for secrets`);
+}
+
+// readPath: where to read the file from when it differs from the reported path
+// (e.g. repository-relative paths read from a subdirectory).
+function scanFile(path, needleMap, structuralPatterns, readPath = path) {
+  if (!existsSync(readPath)) return [];
   let stat;
-  try { stat = statSync(path); } catch { return []; }
+  try { stat = statSync(readPath); } catch { return []; }
   if (!stat.isFile()) return [];
   if (stat.size > MAX_FILE_SIZE) {
-    // 無音でスキップすると「scanned N件」に数だけ入り、走査済みに見えて
-    // しまう。1MB超のファイルへ秘密を置けばゲートを素通りできてしまうため、
-    // 少なくとも気づけるようにstderrへ出す（ブロック挙動は変えない）。
-    console.error(`WARN: skipped ${path} (${stat.size} bytes > ${MAX_FILE_SIZE}) — too large to scan for secrets`);
+    warnTooLarge(path, stat.size);
     return [];
   }
 
   let content;
-  try { content = readFileSync(path, 'utf8'); } catch { return []; }
+  try { content = readFileSync(readPath, 'utf8'); } catch { return []; }
 
+  return scanContent(path, content, needleMap, structuralPatterns);
+}
+
+// === Index (staged) content ===
+// --staged は commit される中身（index の blob）を走査する。作業ツリーを読むと、
+// add した後に作業ツリーだけ直した・消した場合に、commit される版を見逃す。
+// Scan the index blob for --staged: the working tree can differ from what is committed.
+
+function readIndexEntries() {
+  // "<mode> <sha> <stage>\t<path>\0"
+  const entries = new Map();
+  // Stay in the caller's cwd: a relative GIT_DIR / GIT_WORK_TREE is resolved from it, as
+  // for `git commit`. ':/' with --full-name lists the whole index with repository-relative
+  // paths, matching `git diff --name-only --no-relative`. The GIT_*_PATHSPECS variables are
+  // removed for this call only, because they would change the meaning of ':/' (e.g. under
+  // GIT_LITERAL_PATHSPECS it becomes a literal path and the listing comes back empty).
+  // Compared case-insensitively because environment names are case-insensitive on Windows.
+  const pathspecVars = new Set(['GIT_LITERAL_PATHSPECS', 'GIT_GLOB_PATHSPECS', 'GIT_NOGLOB_PATHSPECS', 'GIT_ICASE_PATHSPECS']);
+  const env = {};
+  for (const [name, value] of Object.entries(process.env)) {
+    if (!pathspecVars.has(name.toUpperCase())) env[name] = value;
+  }
+  for (const record of gitList(['ls-files', '--stage', '-z', '--full-name', '--', ':/'], { env })) {
+    const tab = record.indexOf('\t');
+    if (tab < 0) continue;
+    const [mode, sha, stage] = record.slice(0, tab).split(' ');
+    if (stage !== '0') continue;
+    entries.set(record.slice(tab + 1), { mode, sha });
+  }
+  return entries;
+}
+
+function readBlobs(shas) {
+  const unique = [...new Set(shas)];
+  const blobs = new Map();
+  if (unique.length === 0) return blobs;
+  const opts = { maxBuffer: 256 * 1024 * 1024 };
+  const check = execFileSync('git', ['cat-file', '--batch-check'], { ...opts, input: unique.join('\n') + '\n', encoding: 'utf8' });
+  const small = [];
+  for (const line of check.split('\n').filter(Boolean)) {
+    const [sha, type, size] = line.split(' ');
+    if (type !== 'blob') continue;
+    const n = Number(size);
+    blobs.set(sha, { size: n, content: null });
+    if (n <= MAX_FILE_SIZE) small.push(sha);
+  }
+  if (small.length === 0) return blobs;
+  const out = execFileSync('git', ['cat-file', '--batch'], { ...opts, input: small.join('\n') + '\n' });
+  let pos = 0;
+  while (pos < out.length) {
+    const nl = out.indexOf(0x0a, pos);
+    if (nl < 0) break;
+    const [sha, type, size] = out.subarray(pos, nl).toString('utf8').split(' ');
+    pos = nl + 1;
+    if (type !== 'blob') continue;
+    const n = Number(size);
+    blobs.get(sha).content = out.subarray(pos, pos + n).toString('utf8');
+    pos += n + 1;
+  }
+  return blobs;
+}
+
+function scanStagedFiles(files, needleMap, structuralPatterns) {
+  const index = readIndexEntries();
+  const targets = [];
+  const missing = [];
+  for (const path of files) {
+    const entry = index.get(path);
+    if (!entry) { missing.push(path); continue; }
+    // 160000 = submodule (gitlink): not a file in this repository.
+    if (entry.mode === '160000') continue;
+    targets.push({ path, sha: entry.sha });
+  }
+  // A staged path that cannot be found in the index would otherwise be skipped silently
+  // and counted as scanned. Stop instead (fail closed).
+  if (missing.length > 0) {
+    for (const path of missing) {
+      console.error(`ERROR: staged path not found in the index: ${path} — cannot scan what will be committed`);
+    }
+    console.error('ERROR: index に見つからない staged のファイルがあるため、commit される中身を走査できません');
+    process.exit(2);
+  }
+  const blobs = readBlobs(targets.map(t => t.sha));
+  const hits = [];
+  for (const { path, sha } of targets) {
+    const blob = blobs.get(sha);
+    if (!blob) continue;
+    if (blob.size > MAX_FILE_SIZE) {
+      warnTooLarge(path, blob.size);
+      continue;
+    }
+    hits.push(...scanContent(path, blob.content, needleMap, structuralPatterns));
+  }
+  return hits;
+}
+
+function scanContent(path, content, needleMap, structuralPatterns) {
   const hits = [];
   const lines = content.split('\n');
 
@@ -483,7 +591,8 @@ Options:
   --format=text|json    output format (default: text)
   -h, --help            show this help
 
-Environment (required for full coverage; unset = structural regex only):
+Environment (required for full coverage; unset = structural regex only;
+set but missing = exit 2):
   KB_ROOT       path to kb root containing companies.csv / people.csv / servers.csv / applications.csv
   FAMILY_ROOT   path to family CSV root containing people.csv
   Example (PowerShell): $env:KB_ROOT = 'C:/path/to/kb'
@@ -492,7 +601,7 @@ Environment (required for full coverage; unset = structural regex only):
 Exit codes:
   0  no hits, or hits found but --dry-run / no --block
   1  hits found with --block
-  2  configuration / usage error
+  2  configuration / usage error (including KB_ROOT / FAMILY_ROOT set but not found)
 
 Watchlist sources:
   kb/companies.csv (short_name) / people.csv (name) /
@@ -513,24 +622,31 @@ function main() {
   const kb = loadKbWatchlist(KB_ROOT);
   const family = loadFamilyWatchlist(FAMILY_ROOT);
 
-  const warnings = [];
-  if (!kb.available) {
-    if (!KB_ROOT) {
-      warnings.push(`WARN: KB_ROOT env var not set — kb-derived watchlist skipped, structural regex only`);
-      warnings.push(`WARN: KB_ROOT env var が未設定 — kb 由来 watchlist をスキップ・構造 regex のみで継続`);
-    } else {
-      warnings.push(`WARN: KB_ROOT path not found: ${KB_ROOT} — kb-derived watchlist skipped`);
-      warnings.push(`WARN: KB_ROOT パスが見つかりません: ${KB_ROOT} — kb 由来 watchlist をスキップ`);
-    }
+  // Unset = structural regex only (portable OSS default). Set but missing = the
+  // watchlist was moved or renamed; stop instead of silently scanning with less
+  // protection (fail closed, like doxguard).
+  const missing = [];
+  if (KB_ROOT && !kb.available) {
+    missing.push(`ERROR: KB_ROOT is set but not found: ${KB_ROOT} — fix KB_ROOT (the kb folder may have moved)`);
+    missing.push(`ERROR: KB_ROOT は設定されていますが見つかりません — kb の場所が変わっていないか確かめ、KB_ROOT を直してください`);
   }
-  if (!family.available) {
-    if (!FAMILY_ROOT) {
-      warnings.push(`WARN: FAMILY_ROOT env var not set — family watchlist skipped`);
-      warnings.push(`WARN: FAMILY_ROOT env var が未設定 — family watchlist をスキップ`);
-    } else {
-      warnings.push(`WARN: FAMILY_ROOT path not found: ${FAMILY_ROOT} — family watchlist skipped`);
-      warnings.push(`WARN: FAMILY_ROOT パスが見つかりません: ${FAMILY_ROOT} — family watchlist をスキップ`);
-    }
+  if (FAMILY_ROOT && !family.available) {
+    missing.push(`ERROR: FAMILY_ROOT is set but people.csv was not found under it: ${FAMILY_ROOT} — fix FAMILY_ROOT (the family folder may have moved)`);
+    missing.push(`ERROR: FAMILY_ROOT は設定されていますが people.csv が見つかりません — 家族の台帳の場所が変わっていないか確かめ、FAMILY_ROOT を直してください`);
+  }
+  if (missing.length > 0) {
+    for (const m of missing) console.error(m);
+    process.exit(2);
+  }
+
+  const warnings = [];
+  if (!KB_ROOT) {
+    warnings.push(`WARN: KB_ROOT env var not set — kb-derived watchlist skipped, structural regex only`);
+    warnings.push(`WARN: KB_ROOT env var が未設定 — kb 由来 watchlist をスキップ・構造 regex のみで継続`);
+  }
+  if (!FAMILY_ROOT) {
+    warnings.push(`WARN: FAMILY_ROOT env var not set — family watchlist skipped`);
+    warnings.push(`WARN: FAMILY_ROOT env var が未設定 — family watchlist をスキップ`);
   }
 
   // De-duplicate needles (a name can appear in multiple kb tables)
@@ -545,9 +661,19 @@ function main() {
   const filesToScan = allFiles.filter(f => !isExempt(f) && !isBinary(f) && !isSkipFilename(f));
 
   const allHits = [];
-  for (const file of filesToScan) {
-    const hits = scanFile(file, needleMap, structuralPatterns);
-    allHits.push(...hits);
+  if (args.mode === 'staged') {
+    allHits.push(...scanStagedFiles(filesToScan, needleMap, structuralPatterns));
+  } else {
+    // files-from-diff lists repository-relative paths (--no-relative); read them from the
+    // top level so a run from a subdirectory still finds them. all-tracked lists paths
+    // relative to the cwd, so those are read as they are.
+    const readRoot = args.mode === 'files-from-diff'
+      ? execFileSync('git', ['rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim()
+      : null;
+    for (const file of filesToScan) {
+      const hits = scanFile(file, needleMap, structuralPatterns, readRoot ? join(readRoot, file) : file);
+      allHits.push(...hits);
+    }
   }
 
   for (const w of warnings) console.error(w);
