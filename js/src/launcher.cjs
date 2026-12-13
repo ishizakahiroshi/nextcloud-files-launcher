@@ -121,6 +121,31 @@ function createFilesLauncher({ window, document, getEntries, subscribe, unsubscr
     try { window.localStorage.setItem(STORAGE_KEY, mode) } catch (_) {}
     position()
   }
+  function focusableItems() {
+    // Buttons inside a closed <details> are not rendered and cannot take focus;
+    // keep its <summary> so the section can still be opened from the keyboard.
+    return [...popover.querySelectorAll('button:not(:disabled), summary')].filter(node => node.localName === 'summary' || !node.closest('details:not([open])'))
+  }
+  function captureEntryFocus() {
+    const active = document.activeElement
+    if (!active || !entryArea?.contains(active) || modalOpen()) return null
+    const index = focusableItems().indexOf(active)
+    if (active.dataset?.entryId) return { kind: 'entry', id: active.dataset.entryId, index }
+    if (active.classList?.contains('files-launcher-upload-button')) return { kind: 'upload', directory: active.dataset.uploadDirectory || '', index }
+    if (active.localName === 'summary' && active.closest('.files-launcher-other')) return { kind: 'other-summary', index }
+    return { kind: 'other', index }
+  }
+  function restoreEntryFocus(saved) {
+    if (!saved || !popover || popover.hidden || modalOpen()) return
+    let target = null
+    if (saved.kind === 'entry') target = [...entryArea.querySelectorAll('[data-entry-id]:not(:disabled)')].find(node => node.dataset.entryId === saved.id) || null
+    else if (saved.kind === 'upload') target = [...entryArea.querySelectorAll('.files-launcher-upload-button:not(:disabled)')].find(node => node.dataset.uploadDirectory === saved.directory) || null
+    else if (saved.kind === 'other-summary') target = entryArea.querySelector('.files-launcher-other summary')
+    if (target && (target.localName === 'summary' || !target.closest('details:not([open])'))) { target.focus(); return }
+    const items = focusableItems()
+    const fallback = (saved.index >= 0 && items[Math.min(saved.index, items.length - 1)]) || entryArea.querySelector('.files-launcher-entry:not(:disabled), .files-launcher-upload-button:not(:disabled)') || popover.querySelector('.files-launcher-close')
+    fallback?.focus()
+  }
   function buildPopover() {
     popover = element('section', 'files-launcher-popover'); popover.hidden = true; popover.dataset.view = mode
     popover.id = 'files-launcher-popover'; popover.setAttribute('aria-label', translate('Create and upload'))
@@ -136,9 +161,7 @@ function createFilesLauncher({ window, document, getEntries, subscribe, unsubscr
     popover.append(header, toolbar, entryArea, message); document.body.append(popover)
     listen(popover, 'keydown', event => {
       if (busy || modalOpen()) return
-      // Buttons inside a closed <details> are not rendered and cannot take focus;
-      // keep its <summary> so the section can still be opened from the keyboard.
-      const items = [...popover.querySelectorAll('button:not(:disabled), summary')].filter(node => node.localName === 'summary' || !node.closest('details:not([open])')), at = items.indexOf(document.activeElement)
+      const items = focusableItems(), at = items.indexOf(document.activeElement)
       if (['ArrowDown', 'ArrowRight', 'ArrowUp', 'ArrowLeft', 'Home', 'End'].includes(event.key)) {
         event.preventDefault(); const delta = ['ArrowUp', 'ArrowLeft'].includes(event.key) ? -1 : 1
         items[event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 : (at + delta + items.length) % items.length]?.focus()
@@ -194,6 +217,8 @@ function createFilesLauncher({ window, document, getEntries, subscribe, unsubscr
     if (!usable() || !opener?.form.isConnected) { close(); return }
     let entries
     try { entries = currentEntries() } catch (_) { close(); restoreControls(); return }
+    const savedFocus = captureEntryFocus()
+    const wasOtherOpen = Boolean(entryArea.querySelector('.files-launcher-other')?.open)
     entryArea.replaceChildren()
     const createEntries = entries.filter(entry => (entry.category ?? 1) === 1)
     const uploadEntries = entries.filter(entry => entry.category === 0)
@@ -206,14 +231,16 @@ function createFilesLauncher({ window, document, getEntries, subscribe, unsubscr
     const uploads = section(translate('Upload from device'), 'files-launcher-upload')
     for (const [directory, text, glyph] of [[false, translate('Files'), 'upload'], [true, translate('Folders'), 'folder']]) {
       if (directory && !('webkitdirectory' in document.createElement('input'))) continue
-      const action = button('files-launcher-upload-button', '', () => upload(directory)); action.append(icon(glyph), element('span', '', text)); action.disabled = busy; uploads.append(action)
+      const action = button('files-launcher-upload-button', '', () => upload(directory)); action.dataset.uploadDirectory = directory ? 'folder' : 'file'; action.append(icon(glyph), element('span', '', text)); action.disabled = busy; uploads.append(action)
     }
     uploadEntries.forEach(entry => appendEntry(uploads, entry))
     if (otherEntries.length) {
       const details = element('details', 'files-launcher-other'), summary = element('summary', '', translate('Other actions')), items = element('div', 'files-launcher-items')
+      details.open = wasOtherOpen
       otherEntries.forEach(entry => appendEntry(items, entry)); details.append(summary, items); entryArea.append(details)
     }
     position()
+    restoreEntryFocus(savedFocus)
   }
   function open(control) {
     if (!usable()) { scheduleRefresh(); return }
