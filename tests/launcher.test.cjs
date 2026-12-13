@@ -259,6 +259,66 @@ test('arrow keys skip buttons inside a closed Other actions section and stop on 
   app.launcher.destroy(); app.dom.window.close()
 })
 
+test('same-folder refresh keeps keyboard focus on the active item and falls back safely when it disappears', async () => {
+  const app = setup({ entries: [
+    { id: 'doc', displayName: 'Document', handler() {} },
+    { id: 'sheet', displayName: 'Spreadsheet', handler() {} },
+    { id: 'slide', displayName: 'Presentation', handler() {} },
+  ] })
+  app.update(); await flush(); app.open()
+  const { document, window } = app
+  const press = key => document.activeElement.dispatchEvent(new window.KeyboardEvent('keydown', { key, bubbles: true }))
+  const sheetBefore = document.querySelector('[data-entry-id="sheet"]')
+  sheetBefore.focus()
+  assert.equal(document.activeElement, sheetBefore)
+
+  // Same-folder refresh where the focused item still exists
+  app.update({ ...app.folder })
+  const sheetAfter = document.querySelector('[data-entry-id="sheet"]')
+  assert.notEqual(sheetAfter, sheetBefore, 'refresh rebuilds entry buttons')
+  assert.equal(document.activeElement, sheetAfter, 'focus moves to the rebuilt button for the same entry')
+  press('ArrowDown')
+  assert.equal(document.activeElement, document.querySelector('[data-entry-id="slide"]'), 'arrow navigation continues from the preserved entry')
+
+  // Same-folder refresh where the focused item disappears
+  app.setEntries([
+    { id: 'doc', displayName: 'Document', handler() {} },
+    { id: 'sheet', displayName: 'Spreadsheet', handler() {} },
+  ])
+  app.update({ ...app.folder })
+  const popover = document.querySelector('.files-launcher-popover')
+  assert.equal(popover.hidden, false)
+  assert.equal(popover.contains(document.activeElement), true, 'focus stays inside the launcher when the active entry disappears')
+  assert.notEqual(document.activeElement, document.body)
+
+  // Different-folder navigation still closes the launcher
+  app.update({ ...app.folder, path: '/other' })
+  assert.equal(popover.hidden, true)
+  app.launcher.destroy(); app.dom.window.close()
+})
+
+test('same-folder refresh does not steal focus from an open standard modal', async () => {
+  const app = setup({ entries: [
+    { id: 'doc', displayName: 'Document', handler() {} },
+    { id: 'sheet', displayName: 'Spreadsheet', handler() {} },
+  ] })
+  app.update(); await flush(); app.open()
+  const { document } = app
+  document.querySelector('[data-entry-id="sheet"]').focus()
+
+  const dialog = document.createElement('div')
+  dialog.setAttribute('role', 'dialog')
+  const modalInput = document.createElement('input')
+  dialog.append(modalInput)
+  document.body.append(dialog)
+  modalInput.focus()
+  assert.equal(document.activeElement, modalInput)
+
+  app.update({ ...app.folder })
+  assert.equal(document.activeElement, modalInput, 'refresh must not steal focus while a standard modal is open')
+  app.launcher.destroy(); app.dom.window.close()
+})
+
 test('Nextcloud Japanese JS and JSON catalogs register the same translations and plural rule', () => {
   const json = JSON.parse(readFileSync(join(__dirname, '../l10n/ja.json'), 'utf8')); let registration
   runInNewContext(readFileSync(join(__dirname, '../l10n/ja.js'), 'utf8'), { OC: { L10N: { register(...args) { registration = JSON.parse(JSON.stringify(args)) } } } })

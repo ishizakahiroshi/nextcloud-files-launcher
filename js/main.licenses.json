@@ -1,6 +1,6 @@
 {
   "bundle": "js/main.js",
-  "bundleSha256": "14107e5335d6e53df293a1b638614f0c38eb481e79429c149127ead83dac6acf",
+  "bundleSha256": "ba09a0e5b8256e6916972bc45e3cbd6d84c0e5b9aa902d62f50170c8a7ed1c0b",
   "bundleNotices": "js/main.js.LICENSE.txt",
   "bundleNoticesSha256": "59deb1beefe8a57745c00f213c7210de2091cba204db874218075cd48fe43069",
   "lockSha256": "74f58f084e7e549c93184da0aa960c5844d44ead4c410baaaded18449935720c",
