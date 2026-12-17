@@ -1,0 +1,23 @@
+# package.json pins every dependency to an exact version and the workflows pin
+# every action to a commit SHA. Dependabot proposes the updates, so a pin moves
+# in a reviewed pull request instead of going stale. A dependency update has to
+# come with rebuilt bundles: validate.yml fails when js/main.js and the license
+# files do not match a fresh build.
+#
+# The Nextcloud images the workflows run are pinned by digest in the workflow
+# files, and tests/e2e/Dockerfile.nextcloud35 takes its base image as a build
+# argument. Dependabot reads neither, so those are bumped by hand.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: "/"
+    schedule:
+      interval: weekly
+    groups:
+      npm-dependencies:
+        patterns: ["*"]
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: monthly
