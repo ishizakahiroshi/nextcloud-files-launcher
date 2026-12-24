@@ -29,7 +29,7 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm run build
       - run: npm run package
-      - name: Install and disable the candidate on disposable Nextcloud 33
+      - name: Install and disable the candidate on disposable Nextcloud ${{ matrix.major }}
         shell: bash
         run: |
           set -euo pipefail
@@ -51,13 +51,14 @@ jobs:
           done
           test "$ready" = 1 || { echo 'Nextcloud initialization timed out'; exit 1; }
           mkdir -p "$RUNNER_TEMP/launcher-package"
-          tar -xzf build/files_launcher-0.2.0.tar.gz -C "$RUNNER_TEMP/launcher-package"
+          version=$(node -p "require('./package.json').version")
+          tar -xzf "build/files_launcher-${version}.tar.gz" -C "$RUNNER_TEMP/launcher-package"
           docker cp "$RUNNER_TEMP/launcher-package/files_launcher" files-launcher-smoke:/var/www/html/custom_apps/
           docker exec files-launcher-smoke chown -R www-data:www-data /var/www/html/custom_apps/files_launcher
           docker exec files-launcher-smoke sh -c 'cd /var/www/html/custom_apps/files_launcher && sha256sum --check SHA256SUMS'
           docker exec --user www-data -w /var/www/html files-launcher-smoke php occ app:enable files_launcher
           docker exec --user www-data -w /var/www/html files-launcher-smoke php occ app:list --output=json \
-            | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["enabled"].get("files_launcher")=="0.2.0"'
+            | APP_VERSION="$version" python3 -c 'import json,os,sys; d=json.load(sys.stdin); assert d["enabled"].get("files_launcher")==os.environ["APP_VERSION"]'
           curl -fsS http://127.0.0.1:18080/custom_apps/files_launcher/js/main.js -o "$RUNNER_TEMP/served-main.js"
           test "$(sha256sum js/main.js | cut -d' ' -f1)" = "$(sha256sum "$RUNNER_TEMP/served-main.js" | cut -d' ' -f1)"
           docker exec --user www-data -w /var/www/html files-launcher-smoke php occ app:disable files_launcher

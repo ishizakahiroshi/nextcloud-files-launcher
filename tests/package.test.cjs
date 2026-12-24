@@ -1,6 +1,7 @@
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
 const { execFileSync } = require('node:child_process')
+const { readFileSync, readdirSync } = require('node:fs')
 const path = require('node:path')
 
 test('the install archive contains runtime licenses and the App Store changelog only', () => {
@@ -20,4 +21,11 @@ test('text files are checked out with LF so the recorded bundle and lockfile has
   const output = execFileSync('git', ['check-attr', '-z', 'eol', '--', ...files], { cwd: path.resolve(__dirname, '..'), encoding: 'utf8' }).split('\0')
   const values = Object.fromEntries(files.map((_, index) => [output[index * 3], output[index * 3 + 2]]))
   assert.deepEqual(values, Object.fromEntries(files.map(file => [file, 'lf'])))
+})
+
+test('workflows take the archive version from package.json instead of repeating it', () => {
+  const directory = path.join(__dirname, '../.github/workflows')
+  for (const name of readdirSync(directory)) {
+    assert.doesNotMatch(readFileSync(path.join(directory, name), 'utf8'), /files_launcher-\d/, name)
+  }
 })

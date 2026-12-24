@@ -52,7 +52,8 @@ jobs:
             <dependencies><nextcloud min-version="33" max-version="33" /></dependencies>
           </info>
           XML
-          tar -xzf build/files_launcher-0.2.0.tar.gz -C "$root/new"
+          version=$(node -p "require('./package.json').version")
+          tar -xzf "build/files_launcher-${version}.tar.gz" -C "$root/new"
           occ() { docker exec --user www-data -w /var/www/html files-launcher-upgrade php occ "$@"; }
           replace_app() {
             # The exact disposable container path is fixed; no real data is mounted.
@@ -75,7 +76,7 @@ jobs:
           # Local replacement: disable first, then enable so Nextcloud installs the app metadata.
           occ app:disable files_launcher
           occ app:enable files_launcher
-          version_is 0.2.0
+          version_is "$version"
           occ app:disable files_launcher
           replace_app "$root/old"
           occ app:enable files_launcher
