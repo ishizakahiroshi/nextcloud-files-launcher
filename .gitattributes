@@ -1,0 +1,3 @@
+# js/main.licenses.json records hashes of the bundle and lockfile. Keep LF on
+# checkout even with core.autocrlf=true, or npm test reports them as stale.
+* text=auto eol=lf

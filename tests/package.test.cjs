@@ -14,3 +14,10 @@ test('the install archive contains runtime licenses and the App Store changelog 
   assert.ok(names.every(name => name.startsWith('files_launcher/') && !name.includes('..')))
   assert.ok(names.every(name => !/^files_launcher\/(?:tests|node_modules|js\/src)\//.test(name)))
 })
+
+test('text files are checked out with LF so the recorded bundle and lockfile hashes match on Windows', () => {
+  const files = ['js/main.js', 'js/main.js.LICENSE.txt', 'package-lock.json', 'THIRD_PARTY_LICENSES.txt', 'scripts/license-overrides/manifest.json', '.githooks/pre-commit']
+  const output = execFileSync('git', ['check-attr', '-z', 'eol', '--', ...files], { cwd: path.resolve(__dirname, '..'), encoding: 'utf8' }).split('\0')
+  const values = Object.fromEntries(files.map((_, index) => [output[index * 3], output[index * 3 + 2]]))
+  assert.deepEqual(values, Object.fromEntries(files.map(file => [file, 'lf'])))
+})
