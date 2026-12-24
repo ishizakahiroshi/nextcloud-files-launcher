@@ -7,8 +7,7 @@ test('the install archive contains runtime licenses and the App Store changelog 
   const root = path.resolve(__dirname, '..')
   const version = require('../package.json').version
   execFileSync(process.execPath, [path.join(root, 'scripts/package.mjs')], { cwd: root, stdio: 'pipe' })
-  const archive = path.join(root, 'build', `files_launcher-${version}.tar.gz`)
-  const names = execFileSync('tar', ['-tzf', archive], { encoding: 'utf8' }).trim().split(/\r?\n/)
+  const names = execFileSync('tar', ['-tzf', `files_launcher-${version}.tar.gz`], { cwd: path.join(root, 'build'), encoding: 'utf8' }).trim().split(/\r?\n/)
   for (const required of ['files_launcher/CHANGELOG.md', 'files_launcher/LICENSE', 'files_launcher/NOTICE', 'files_launcher/THIRD_PARTY_LICENSES.txt', 'files_launcher/SHA256SUMS']) {
     assert.ok(names.includes(required), `Missing ${required}`)
   }
