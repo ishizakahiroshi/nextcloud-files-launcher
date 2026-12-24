@@ -1,7 +1,8 @@
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
 const { execFileSync } = require('node:child_process')
-const { readFileSync, readdirSync } = require('node:fs')
+const { copyFileSync, mkdtempSync, readFileSync, readdirSync, rmSync } = require('node:fs')
+const { tmpdir } = require('node:os')
 const path = require('node:path')
 
 test('the install archive contains runtime licenses and the App Store changelog only', () => {
@@ -18,7 +19,16 @@ test('the install archive contains runtime licenses and the App Store changelog 
 
 test('text files are checked out with LF so the recorded bundle and lockfile hashes match on Windows', () => {
   const files = ['js/main.js', 'js/main.js.LICENSE.txt', 'package-lock.json', 'THIRD_PARTY_LICENSES.txt', 'scripts/license-overrides/manifest.json', '.githooks/pre-commit']
-  const output = execFileSync('git', ['check-attr', '-z', 'eol', '--', ...files], { cwd: path.resolve(__dirname, '..'), encoding: 'utf8' }).split('\0')
+  // Use a throwaway repository so this also runs from a source archive without .git.
+  const temp = mkdtempSync(path.join(tmpdir(), 'files-launcher-attributes-'))
+  let output
+  try {
+    execFileSync('git', ['init', '-q', temp])
+    copyFileSync(path.join(__dirname, '../.gitattributes'), path.join(temp, '.gitattributes'))
+    output = execFileSync('git', ['-C', temp, 'check-attr', '-z', 'eol', '--', ...files], { encoding: 'utf8' }).split('\0')
+  } finally {
+    rmSync(temp, { recursive: true, force: true })
+  }
   const values = Object.fromEntries(files.map((_, index) => [output[index * 3], output[index * 3 + 2]]))
   assert.deepEqual(values, Object.fromEntries(files.map(file => [file, 'lf'])))
 })
