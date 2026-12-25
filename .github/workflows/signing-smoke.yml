@@ -2,7 +2,7 @@ name: Disposable signing smoke test
 on:
   workflow_dispatch:
   push:
-    branches: [main, wt/store-compat]
+    branches: [main]
   pull_request:
 permissions:
   contents: read

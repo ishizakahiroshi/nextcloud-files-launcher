@@ -1,8 +1,6 @@
 name: Nextcloud disposable app upgrade check
 on:
   workflow_dispatch:
-  push:
-    branches: [wt/store-compat]
 permissions:
   contents: read
 jobs:
