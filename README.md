@@ -29,13 +29,15 @@ npm run build
 npm run package
 ```
 
-Verify `build/SHA256SUMS.txt`. Extract the tar.gz into a writable custom-apps directory configured in Nextcloud's `apps_paths`. The archive contains one directory, `files_launcher/`, matching the app ID. Set ownership to the web-server user, directories to 755 and files to 644. From the Nextcloud installation:
+Verify the archive with `cd build && sha256sum --check SHA256SUMS.txt`. Extract the tar.gz into a writable custom-apps directory configured in Nextcloud's `apps_paths`. The archive contains one directory, `files_launcher/`, matching the app ID. Set ownership to the web-server user, directories to 755 and files to 644. From the Nextcloud installation:
 
 ```sh
 sudo -u www-data php occ app:enable files_launcher
 ```
 
-Reload Files and open a folder with creation permission. To return to the native interface, run `sudo -u www-data php occ app:disable files_launcher` and reload. Keep the previous package before updating. There is no App Store update channel until a signed release is published.
+Reload Files and open a folder with creation permission. To return to the native interface, run `sudo -u www-data php occ app:disable files_launcher` and reload.
+
+To update by hand, keep the previous package, run `app:disable`, replace the whole `files_launcher/` directory, then run `app:enable` and reload. Replacing the files while the app stays enabled does not update the version registered in Nextcloud. There is no App Store update channel until a signed release is published.
 
 ## Development and compatibility
 

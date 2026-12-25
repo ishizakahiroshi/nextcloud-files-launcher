@@ -23,7 +23,7 @@ await mkdir(join(root, 'build'), { recursive: true })
 const stage = await mkdtemp(join(tmpdir(), 'files-launcher-package-'))
 const stagePath = resolve(stage)
 if (!stagePath.startsWith(resolve(tmpdir()) + sep) || !stagePath.includes('files-launcher-package-')) throw new Error('Unsafe staging path')
-const archive = join(root, 'build', `files_launcher-${pkg.version}.tar.gz`)
+const buildDir = join(root, 'build'), archiveName = `files_launcher-${pkg.version}.tar.gz`, archive = join(buildDir, archiveName)
 try {
   const hashes = []
   for (const relative of files) {
@@ -34,8 +34,10 @@ try {
     hashes.push(`${createHash('sha256').update(bytes).digest('hex')}  ${relative}`)
   }
   await writeFile(join(stage, 'files_launcher/SHA256SUMS'), hashes.join('\n') + '\n')
-  execFileSync('tar', ['-czf', archive, '-C', stage, 'files_launcher'])
-  const entries = execFileSync('tar', ['-tzf', archive], { encoding: 'utf8' }).trim().split(/\r?\n/)
+  // Name the archive relative to cwd: GNU tar (Git Bash on Windows) reads the
+  // colon in an absolute C:\ path as a remote host.
+  execFileSync('tar', ['-czf', archiveName, '-C', stage, 'files_launcher'], { cwd: buildDir })
+  const entries = execFileSync('tar', ['-tzf', archiveName], { cwd: buildDir, encoding: 'utf8' }).trim().split(/\r?\n/)
   const allowed = new Set(files.map(f => `files_launcher/${f}`).concat('files_launcher/SHA256SUMS'))
   for (const entry of entries) {
     if (entry.includes('..') || entry.startsWith('/') || !entry.startsWith('files_launcher/')) throw new Error('Unsafe archive entry')
