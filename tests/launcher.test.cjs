@@ -57,6 +57,23 @@ test('revalidates enabled entries immediately before invoking an old tile', asyn
   app.launcher.destroy(); app.dom.window.close()
 })
 
+test('a failed entry check reports the failure and allows a retry', async () => {
+  let fail = false, calls = 0
+  const app = setup({ entries: [{
+    id: 'doc', displayName: 'Document', handler() { calls++ },
+    enabled() { if (fail) throw new Error('synthetic failure'); return true },
+  }] })
+  app.update(); await flush(); app.open()
+  const action = app.document.querySelector('[data-entry-id]'), status = app.document.querySelector('.files-launcher-status')
+  fail = true; action.click(); await flush()
+  assert.equal(calls, 0)
+  assert.equal(status.textContent, 'Unable to complete the action. Please try again.')
+  fail = false; action.click(); await flush()
+  assert.equal(calls, 1)
+  assert.equal(status.textContent, '')
+  app.launcher.destroy(); app.dom.window.close()
+})
+
 test('cancel from a modal leaves the launcher available for another action', async () => {
   const app = setup()
   app.setEntries([{ id: 'folder', displayName: 'Folder', handler: () => new Promise(resolve => {
@@ -131,13 +148,34 @@ test('multiple pickers replace independently and removal closes their active pop
   app.launcher.destroy(); app.dom.window.close()
 })
 
+test('retrying with files after a failed folder picker clears the error', async () => {
+  const app = setup(); app.update(); await flush(); app.open()
+  const input = app.document.querySelector('input'), status = app.document.querySelector('.files-launcher-status'), modes = []
+  input.click = () => {
+    modes.push(input.webkitdirectory)
+    if (modes.length === 1) throw new Error('synthetic picker failure')
+    input.dispatchEvent(new app.window.Event('cancel'))
+  }
+  app.document.querySelector('[data-upload-directory="folder"]').click()
+  assert.equal(status.textContent, 'Unable to open the file picker.')
+  assert.equal(input.webkitdirectory, false)
+  app.document.querySelector('[data-upload-directory="file"]').click()
+  assert.deepEqual(modes, [true, false])
+  assert.equal(status.textContent, '')
+  app.launcher.destroy(); app.dom.window.close()
+})
+
 test('upload delegates to native input and restores directory flags after cancel/change', async () => {
   const app = setup(); app.update(); await flush(); app.open()
   const input = app.document.querySelector('input'), observed = []
-  input.click = () => observed.push([input.hasAttribute('webkitdirectory'), input.multiple])
+  input.addEventListener('click', event => {
+    event.preventDefault()
+    observed.push([input.hasAttribute('webkitdirectory'), input.multiple])
+  })
   app.document.querySelectorAll('.files-launcher-upload-button')[1].click()
   assert.deepEqual(observed, [[true, true]])
   input.dispatchEvent(new app.window.Event('cancel')); assert.equal(input.hasAttribute('webkitdirectory'), false)
+  assert.equal(app.document.querySelector('.files-launcher-popover').hidden, false)
   app.document.querySelectorAll('.files-launcher-upload-button')[0].click()
   input.dispatchEvent(new app.window.Event('change')); assert.deepEqual(observed[1], [false, true])
   assert.equal(input.hasAttribute('webkitdirectory'), false)
@@ -189,8 +227,31 @@ test('same folder contents refresh while the dialog is open does not close launc
   const app = setup(); let cancel
   app.setEntries([{ id: 'folder', displayName: 'Folder', handler: () => new Promise(resolve => { cancel = resolve }) }])
   app.update(); await flush(); app.open(); app.document.querySelector('[data-entry-id]').click()
-  app.update({ ...app.folder }); cancel(null); await flush()
+  app.setEntries([{ id: 'doc', displayName: 'Document', handler: folder => app.calls.push(folder) }])
+  const updated = { ...app.folder }
+  app.update(updated); cancel(null); await flush()
   assert.equal(app.document.querySelector('.files-launcher-popover').hidden, false)
+  assert.equal(app.document.activeElement.dataset.entryId, 'doc')
+  app.document.activeElement.click(); await flush()
+  assert.equal(app.calls.length, 1)
+  assert.equal(app.calls[0], updated)
+  app.launcher.destroy(); app.dom.window.close()
+})
+
+test('a late failure in the previous folder does not affect the reopened launcher', async () => {
+  let fail
+  const app = setup({ entries: [{ id: 'doc', displayName: 'Document', handler: () => new Promise((_, reject) => { fail = reject }) }] })
+  app.update(); await flush(); app.open(); app.document.querySelector('[data-entry-id]').click()
+  app.window.history.pushState({}, '', '?dir=/other')
+  const other = { ...app.folder, path: '/other' }
+  app.update(other); await flush(); app.open()
+  app.setEntries([{ id: 'sheet', displayName: 'Spreadsheet', handler() {} }])
+  app.update({ ...other })
+  fail(new Error('synthetic failure')); await flush()
+  assert.equal(app.document.querySelector('.files-launcher-popover').hidden, false)
+  assert.equal(app.document.querySelector('.files-launcher-status').textContent, '')
+  assert.equal(app.document.querySelector('[data-entry-id]').dataset.entryId, 'sheet')
+  assert.equal(app.document.querySelector('[data-entry-id]').disabled, false)
   app.launcher.destroy(); app.dom.window.close()
 })
 
