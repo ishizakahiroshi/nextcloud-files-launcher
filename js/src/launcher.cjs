@@ -176,18 +176,25 @@ function createFilesLauncher({ window, document, getEntries, subscribe, unsubscr
   }
   async function runEntry(id, control) {
     if (busy || !usable() || !opener?.form.isConnected) return
-    const entry = currentEntries().find(item => item.id === id)
-    if (!entry) { refreshPopover(); return }
     const captured = context
-    busy = true; setDisabled(true); message.textContent = ''
-    try { await entry.handler(captured.folder, captured.contents) }
-    catch (_) { message.textContent = translate('Unable to complete the action. Please try again.') }
-    finally {
+    try {
+      const entry = currentEntries().find(item => item.id === id)
+      if (!entry) { refreshPopover(); return }
+      busy = true; setDisabled(true); message.textContent = ''
+      await entry.handler(captured.folder, captured.contents)
+    } catch (_) {
+      if (control.isConnected) message.textContent = translate('Unable to complete the action. Please try again.')
+    } finally {
       busy = false; setDisabled(false)
-      if (!usable() || contextKey(context) !== contextKey(captured)) close()
-      // Template handlers may return before their picker closes. Do not steal
-      // focus from that second standard modal, or close the launcher on cancel.
-      else if (!popover.hidden && !modalOpen()) control.focus()
+      // Reopening replaces the buttons. Only the original menu owns this result.
+      if (control.isConnected) {
+        if (!usable() || contextKey(context) !== contextKey(captured)) close()
+        // Template handlers may return before their picker closes. Do not steal
+        // focus from that second standard modal, or close the launcher on cancel.
+        else if (!popover.hidden && !modalOpen()) control.focus()
+      }
+      // update() defers refreshing the available actions while a handler is busy.
+      if (context !== captured) refreshPopover()
     }
   }
   function setDisabled(disabled) { for (const action of entryArea.querySelectorAll('button')) action.disabled = disabled }
@@ -210,6 +217,7 @@ function createFilesLauncher({ window, document, getEntries, subscribe, unsubscr
     }
     uploadCleanups.set(input, cleanup)
     input.addEventListener('change', cleanup, { once: true }); input.addEventListener('cancel', cleanup, { once: true })
+    message.textContent = ''
     try { input.click() } catch (_) { cleanup(); message.textContent = translate('Unable to open the file picker.') }
   }
   function refreshPopover() {
@@ -288,6 +296,8 @@ function createFilesLauncher({ window, document, getEntries, subscribe, unsubscr
   // outside-click listener would also close the launcher on the same click.
   listen(document, 'click', event => {
     if (!popover || popover.hidden || busy || modalOpen() || event.target.closest?.(MODAL)) return
+    // The delegated input.click() is part of the upload action, outside the popover.
+    if (event.target === opener?.form.querySelector(INPUT)) return
     if (!popover.contains(event.target) && ![...controls.values()].some(control => control.trigger.contains(event.target))) close()
   }, true)
   listen(document, 'keydown', event => {
